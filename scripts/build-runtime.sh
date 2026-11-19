@@ -44,13 +44,20 @@ command -v uv >/dev/null || { printf 'build-runtime: uv is required (https://doc
 version="${ENGINE_VERSION:?engine.lock must set ENGINE_VERSION}"
 UV_PYTHON_INSTALL_DIR="$staging/python" uv python install --quiet "${VLLM_PYTHON:-3.12}"
 python_bin="$(UV_PYTHON_INSTALL_DIR="$staging/python" uv python find --python-preference only-managed "${VLLM_PYTHON:-3.12}")"
-uv venv --quiet --python "$python_bin" --relocatable "$staging/venv"
-uv pip install --quiet --python "$staging/venv/bin/python" ${VLLM_EXTRA_INDEX:+--extra-index-url "$VLLM_EXTRA_INDEX"} "vllm==$version"
-cat > "$staging/bin/server" <<'SH'
+# No venv: its interpreter link is an absolute path, and the runtime is read
+# from another path inside the node's container. The standalone CPython is
+# relocatable, so vLLM goes straight into its site-packages.
+uv pip install --quiet --python "$python_bin" --break-system-packages \
+  ${VLLM_EXTRA_INDEX:+--extra-index-url "$VLLM_EXTRA_INDEX"} "vllm==$version"
+# uv's minor-version folder is an absolute symlink; name the real one.
+python_bin="$(readlink -f "$python_bin")"
+rm -f "$staging"/python/cpython-*-gnu 2>/dev/null || true
+python_rel="${python_bin#"$staging"/}"
+cat > "$staging/bin/server" <<SH
 #!/bin/sh
 # vLLM's OpenAI-compatible server from this runtime.
-here="$(cd "$(dirname "$0")/.." && pwd -P)"
-exec "$here/venv/bin/python" -m vllm.entrypoints.openai.api_server "$@"
+here="\$(cd "\$(dirname "\$0")/.." && pwd -P)"
+exec "\$here/$python_rel" -m vllm.entrypoints.openai.api_server "\$@"
 SH
 chmod +x "$staging/bin/server"
 commit="$ENGINE_COMMIT"
