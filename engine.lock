@@ -6,7 +6,7 @@
 ENGINE_REPOSITORY=https://github.com/pieceofmindcloud/vllm.git
 ENGINE_UPSTREAM=https://github.com/vllm-project/vllm
 ENGINE_BRANCH=pom
-ENGINE_COMMIT=ea751d216315d928a9decf2adf1e359ca1854add
+ENGINE_COMMIT=1ded9e8447fc2907834e1d45a661424b97e1321f
 # The official release the fork's branch starts from.
 ENGINE_VERSION=0.34.0
 ENGINE_BASE_TAG=v0.34.0

@@ -129,9 +129,9 @@ fn engine_args(request: &LoadRequest, stage: bool) -> Vec<String> {
         request.sessions.max(1).to_string(),
         "--enable-prefix-caching".into(),
     ];
-    // A stage runs in one process on one GPU (the stream pipeline has no
-    // tensor parallelism inside a stage), so it takes no TP size.
-    if !stage && request.gpus.len() > 1 {
+    // Several GPUs of a machine run as tensor-parallel ranks, also inside a
+    // stage of a split (the stage's rank 0 holds the stream).
+    if request.gpus.len() > 1 {
         args.extend([
             "--tensor-parallel-size".into(),
             request.gpus.len().to_string(),
@@ -183,16 +183,14 @@ fn stage_args(request: &LoadRequest, role: StageRole) -> Result<Vec<String>, Str
     Ok(args)
 }
 
-/// A stage sees only the first GPU it was given: one process, one device.
-fn engine_env(request: &LoadRequest, stage: bool) -> Vec<(String, String)> {
+fn engine_env(request: &LoadRequest) -> Vec<(String, String)> {
     let mut env = vec![
         ("VLLM_NO_USAGE_STATS".into(), "1".into()),
         ("DO_NOT_TRACK".into(), "1".into()),
         ("HF_HUB_OFFLINE".into(), "1".into()),
     ];
     if !request.gpus.is_empty() {
-        let used = if stage { &request.gpus[..1] } else { &request.gpus[..] };
-        let gpus: Vec<String> = used.iter().map(u32::to_string).collect();
+        let gpus: Vec<String> = request.gpus.iter().map(u32::to_string).collect();
         env.push(("CUDA_VISIBLE_DEVICES".into(), gpus.join(",")));
         env.push(("HIP_VISIBLE_DEVICES".into(), gpus.join(",")));
     }
@@ -211,7 +209,7 @@ pub fn first_stage_command(
     Ok(Launch {
         program: runtime.join("bin/stage"),
         args,
-        env: engine_env(request, true),
+        env: engine_env(request),
         health_path: String::new(),
         served_model: request.model_label.clone(),
     })
@@ -247,7 +245,7 @@ pub fn server_command(
         }
         args.extend(stage_args(request, role)?);
         launch.args = args;
-        launch.env = engine_env(request, true);
+        launch.env = engine_env(request);
     }
     Ok(launch)
 }
@@ -390,12 +388,12 @@ mod tests {
         assert!(args.contains("--pipeline-stream-layers 14:28"));
         assert!(args.contains("--tool-call-parser hermes --enable-auto-tool-choice"));
         assert!(args.contains("--max-model-len 4096"));
-        // one process and one GPU per stage: no TP, the first GPU only
+        // both GPUs of each stage run as tensor-parallel ranks
         for launch in [&first, &server] {
-            assert!(!launch.args.join(" ").contains("--tensor-parallel-size"));
+            assert!(launch.args.join(" ").contains("--tensor-parallel-size 2"));
             assert!(launch
                 .env
-                .contains(&("CUDA_VISIBLE_DEVICES".into(), "1".into())));
+                .contains(&("CUDA_VISIBLE_DEVICES".into(), "1,0".into())));
         }
     }
 

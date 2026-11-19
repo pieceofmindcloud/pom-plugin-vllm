@@ -1,12 +1,20 @@
 # vLLM stages over the POM link: design
 
-Status: option A implemented, 2026-11-19. Fork branch `pom` (merge of
-`feature/pp-stream-transport`): stream-joined stages, one process each,
-checked on one GPU with two stages of Qwen3-0.6B (even and uneven ranges):
-the answers equal the whole model's. The plugin runs two stages
-(`launch::StageRole`) and adapts the stream to the POM's request/answer link
-(`src/stage.rs`). Not yet: more than two stages, tensor parallelism inside a
-stage, the micro-pipelining (calls run one after the other).
+Status: option A implemented, 2026-11-19. Fork branch `pom` (merges of
+`feature/pp-stream-transport`): stream-joined stages, one process group each,
+checked with two stages of Qwen3-0.6B (even and uneven ranges): on one GPU the
+answers equal the whole model's. A stage may run several tensor-parallel
+ranks (the stage's rank 0 holds the stream and relays to the others), and the
+stages may differ in tensor-parallel size; checked on a machine with an RTX
+3060 and an RTX 5060 Ti with TP 2 + 1, 1 + 2 and 1 + 1. Where a stage runs on
+a different GPU architecture the greedy answers may part after a few dozen
+tokens (different kernels, the same with TP 1 + 1), never on one GPU. The
+plugin runs two stages (`launch::StageRole`), each on all the GPUs the deploy
+gives its machine, and adapts the stream to the POM's request/answer link
+(`src/stage.rs`). Tensor parallelism needs room in `/dev/shm` for vLLM's
+worker queues (a container's 64 MB default is not enough: give it
+`--shm-size`, 8 GB here). Not yet: more than two stages, the micro-pipelining
+(calls run one after the other), a ROCm runtime.
 
 Proposal, 2026-11-18. Fork `pieceofmindcloud/vllm`, branch `pom`
 (from the official v0.34.0, the release `engine.lock` pins).
