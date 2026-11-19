@@ -303,7 +303,7 @@ pub fn setting_flags(settings: &serde_json::Map<String, serde_json::Value>) -> V
     for (key, value) in settings {
         if matches!(
             key.as_str(),
-            "speculative_method" | "num_speculative_tokens" | "ngram_table"
+            "speculative_method" | "num_speculative_tokens" | "ngram_table" | "vision_encoder"
         ) {
             continue;
         }
@@ -320,6 +320,11 @@ pub fn setting_flags(settings: &serde_json::Map<String, serde_json::Value>) -> V
             Value::Number(number) => args.extend([flag, number.to_string()]),
             _ => {}
         }
+    }
+    match settings.get("vision_encoder").and_then(Value::as_str) {
+        Some("replicated") => args.extend(["--mm-encoder-tp-mode".into(), "data".into()]),
+        Some("off") => args.push("--language-model-only".into()),
+        _ => {}
     }
     match settings.get("ngram_table").and_then(Value::as_str) {
         Some("ram") => args.extend(["--engram-config".into(), r#"{"cpu_offload":true}"#.into()]),
@@ -410,6 +415,11 @@ mod tests {
         let args = setting_flags(settings.as_object().unwrap()).join(" ");
         assert!(args.contains(r#"--engram-config {"disk_offload":true}"#));
         assert!(!args.contains("--ngram-table"));
+        let replicated = setting_flags(json!({"vision_encoder": "replicated"}).as_object().unwrap()).join(" ");
+        assert_eq!(replicated, "--mm-encoder-tp-mode data");
+        let off = setting_flags(json!({"vision_encoder": "off"}).as_object().unwrap()).join(" ");
+        assert_eq!(off, "--language-model-only");
+        assert!(setting_flags(json!({"vision_encoder": "auto"}).as_object().unwrap()).is_empty());
         assert!(args.contains("--enforce-eager"));
         assert!(!args.contains("async"));
         assert!(!args.contains("--dtype"));
