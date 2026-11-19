@@ -115,9 +115,45 @@ fn connect_retrying(port: u16, deadline: Instant) -> std::io::Result<TcpStream> 
 
 /// The earlier stage's side: the node connects to `port` (loopback) with the
 /// token; the frames go to the vLLM stage listening at `inner`.
+///
+/// vLLM's stream protocol has no resumption: a stage serves one next stage
+/// from its first call on. So a link holds one session at a time, and when a
+/// session ends (the later stage left) or a new one opens (the later stage
+/// came back while the old connection looked alive), the old session's
+/// engine stream is closed: the earlier vLLM stage then stops, and the
+/// engine manager starts it again on the same `inner` port (`take_lost`).
+/// Before, the engine stream outlived its session and a later stage that
+/// reconnected waited forever on an engine still bound to the dead one.
 pub struct EarlierLink {
     pub port: u16,
     pub token: String,
+    state: Arc<Mutex<LinkState>>,
+}
+
+#[derive(Default)]
+struct LinkState {
+    /// The open session: its number and its two streams (node, engine).
+    current: Option<(u64, TcpStream, Option<TcpStream>)>,
+    sessions: u64,
+    /// A session ended since the last `take_lost`: the engine was told to stop.
+    lost: bool,
+    stopped: bool,
+}
+
+impl LinkState {
+    fn close_current(&mut self) {
+        if let Some((_, node, engine)) = self.current.take() {
+            let _ = node.shutdown(Shutdown::Both);
+            if let Some(engine) = engine {
+                let _ = engine.shutdown(Shutdown::Both);
+            }
+            self.lost = true;
+        }
+    }
+}
+
+fn locked(state: &Mutex<LinkState>) -> std::sync::MutexGuard<'_, LinkState> {
+    state.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 impl EarlierLink {
@@ -127,21 +163,40 @@ impl EarlierLink {
             .local_addr()
             .map_err(|error| error.to_string())?
             .port();
-        let engine: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
-        let secret = token.clone();
+        let state = Arc::new(Mutex::new(LinkState::default()));
+        let (secret, shared) = (token.clone(), Arc::clone(&state));
         thread::Builder::new()
             .name("vllm-stage-link".into())
             .spawn(move || {
                 for connection in listener.incoming().flatten() {
-                    let engine = Arc::clone(&engine);
-                    let secret = secret.clone();
+                    if locked(&shared).stopped {
+                        return;
+                    }
+                    let (state, secret) = (Arc::clone(&shared), secret.clone());
                     thread::spawn(move || {
-                        let _ = serve_node(connection, inner, &secret, &engine);
+                        let _ = serve_node(connection, inner, &secret, &state);
                     });
                 }
             })
             .map_err(|error| error.to_string())?;
-        Ok(Self { port, token })
+        Ok(Self { port, token, state })
+    }
+
+    /// Whether a session ended since the last call: the earlier vLLM stage
+    /// was told to stop and an exit of its process is expected.
+    pub fn take_lost(&self) -> bool {
+        std::mem::take(&mut locked(&self.state).lost)
+    }
+}
+
+impl Drop for EarlierLink {
+    fn drop(&mut self) {
+        let mut state = locked(&self.state);
+        state.stopped = true;
+        state.close_current();
+        drop(state);
+        // Wakes the accept loop so it sees the flag and releases the port.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
     }
 }
 
@@ -149,7 +204,7 @@ fn serve_node(
     mut node: TcpStream,
     inner: u16,
     token: &str,
-    engine: &Arc<Mutex<Option<TcpStream>>>,
+    state: &Arc<Mutex<LinkState>>,
 ) -> std::io::Result<()> {
     let _ = node.set_nodelay(true);
     let hello = read_frame(&mut node)?;
@@ -161,21 +216,52 @@ fn serve_node(
         let _ = node.shutdown(Shutdown::Both);
         return Err(std::io::Error::other("stage link: wrong token"));
     }
-    let stream = {
-        let mut slot = engine.lock().unwrap_or_else(|poison| poison.into_inner());
-        if slot.is_none() {
-            *slot = Some(connect_retrying(
-                inner,
-                Instant::now() + Duration::from_secs(3600),
-            )?);
+    // This session replaces any other: the engine serves one next stage.
+    let session = {
+        let mut guard = locked(state);
+        if guard.stopped {
+            return Err(std::io::Error::other("stage link: stopped"));
         }
-        slot.as_ref().map(TcpStream::try_clone).transpose()?
+        guard.close_current();
+        guard.sessions += 1;
+        let session = guard.sessions;
+        guard.current = Some((session, node.try_clone()?, None));
+        session
     };
-    let Some(mut to_engine) = stream else {
-        return Err(std::io::Error::other("stage link: no engine"));
+    let ends = |state: &Mutex<LinkState>| {
+        let mut guard = locked(state);
+        if guard.current.as_ref().is_some_and(|(open, _, _)| *open == session) {
+            guard.close_current();
+        }
     };
+    // A restarted engine listens again only once it has loaded.
+    let connected = connect_retrying(inner, Instant::now() + Duration::from_secs(3600));
+    let mut to_engine = match connected {
+        Ok(stream) => stream,
+        Err(error) => {
+            ends(state);
+            return Err(error);
+        }
+    };
+    {
+        let mut guard = locked(state);
+        match guard.current.as_mut() {
+            Some((open, _, engine)) if *open == session => *engine = Some(to_engine.try_clone()?),
+            // Replaced while connecting: this engine stream is the dead session's.
+            _ => {
+                let _ = to_engine.shutdown(Shutdown::Both);
+                return Err(std::io::Error::other("stage link: replaced"));
+            }
+        }
+    }
+    let result = relay_earlier(&mut node, &mut to_engine);
+    ends(state);
+    result
+}
+
+fn relay_earlier(node: &mut TcpStream, to_engine: &mut TcpStream) -> std::io::Result<()> {
     let mut from_engine = to_engine.try_clone()?;
-    write_frame(&mut node, &envelope(b'K', &[]))?;
+    write_frame(node, &envelope(b'K', &[]))?;
 
     // The engine's frames, as it writes them.
     let (frame_tx, frame_rx) = channel::<Vec<u8>>();
@@ -211,7 +297,7 @@ fn serve_node(
         }
         Ok(())
     });
-    while let Ok(request) = read_frame(&mut node) {
+    while let Ok(request) = read_frame(node) {
         if request.len() < 2 || request[0] != KIND_BYTES || request[1] != b'D' {
             break;
         }
@@ -222,6 +308,9 @@ fn serve_node(
         }
     }
     drop(poll_tx);
+    // The writer may wait on a frame the engine will never write: closing
+    // the engine stream ends the reader, and with it the writer.
+    let _ = to_engine.shutdown(Shutdown::Both);
     let _ = writer.join();
     Ok(())
 }
@@ -364,5 +453,46 @@ mod tests {
             write_frame(&mut later_engine, &frame(BROADCAST, b"7")).unwrap();
         }
         assert_eq!(read_frame(&mut later_engine).unwrap(), frame(REPLY, b"ok"));
+    }
+
+    /// A later stage that reconnects: the old session's engine stream is
+    /// closed (the vLLM stage stops) and the new session reaches the engine
+    /// listening again, never the dead session's stream.
+    #[test]
+    fn a_later_stage_that_returns_gets_a_fresh_engine_stream() {
+        let engine = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let inner = engine.local_addr().unwrap().port();
+        let link = EarlierLink::serve(inner, "tok".into()).unwrap();
+        let hello = |port: u16| {
+            let mut node = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            node.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write_frame(&mut node, &envelope(b'H', b"tok")).unwrap();
+            assert_eq!(read_frame(&mut node).unwrap(), envelope(b'K', &[]));
+            node
+        };
+        let first = hello(link.port);
+        let (mut old_engine, _) = engine.accept().unwrap();
+        old_engine.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // The later stage comes back while the first connection still looks open.
+        let mut second = hello_after_accept(&engine, link.port, &hello);
+        let mut byte = [0u8; 1];
+        assert_eq!(old_engine.read(&mut byte).unwrap(), 0, "the old engine stream is closed");
+        assert!(link.take_lost());
+        drop(first);
+        let (mut new_engine, _) = second.1;
+        write_frame(&mut second.0, &envelope(b'D', &pack(&[frame(CALL, b"x")]))).unwrap();
+        assert_eq!(read_frame(&mut new_engine).unwrap(), frame(CALL, b"x"));
+    }
+
+    fn hello_after_accept(
+        engine: &TcpListener,
+        port: u16,
+        hello: &dyn Fn(u16) -> TcpStream,
+    ) -> (TcpStream, (TcpStream, std::net::SocketAddr)) {
+        let (sender, receiver) = channel();
+        let listener = engine.try_clone().unwrap();
+        thread::spawn(move || sender.send(listener.accept().unwrap()).unwrap());
+        let node = hello(port);
+        (node, receiver.recv_timeout(Duration::from_secs(5)).unwrap())
     }
 }

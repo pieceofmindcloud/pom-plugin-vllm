@@ -308,6 +308,7 @@ impl Engine {
             child: None,
             deadline: None,
             health: None,
+            earlier: None,
         };
         let manager = thread::Builder::new()
             .name(format!("pom-plugin-{}-engine", crate::PLUGIN_CODE))
@@ -541,6 +542,9 @@ struct Manager {
     deadline: Option<Instant>,
     /// The engine's port and health path while it loads.
     health: Option<(u16, String)>,
+    /// An earlier stage's link and launch: when the later stage leaves, the
+    /// link stops the vLLM stage and it is started again on the same link.
+    earlier: Option<(crate::stage::EarlierLink, launch::Launch)>,
 }
 
 impl Manager {
@@ -601,6 +605,7 @@ impl Manager {
         }
         self.health = None;
         self.deadline = None;
+        self.earlier = None;
         self.update(|snapshot| {
             snapshot.engine = None;
             snapshot.link = None;
@@ -640,7 +645,7 @@ impl Manager {
                     Err(error) => return self.fail(error),
                 };
                 match crate::stage::EarlierLink::serve(inner, http::random_hex(24)) {
-                    Ok(served) => earlier = Some((served.port, served.token)),
+                    Ok(served) => earlier = Some(served),
                     Err(error) => return self.fail(error),
                 }
                 launch::first_stage_command(&runtime, &request, inner)
@@ -684,7 +689,12 @@ impl Manager {
                 // The earlier stage has no API: it is ready once it runs;
                 // the later stage waits on the link while it loads.
                 self.child = Some(child);
-                self.update(|snapshot| snapshot.link = earlier.clone());
+                let link = earlier.map(|link| {
+                    let shown = (link.port, link.token.clone());
+                    self.earlier = Some((link, launch.clone()));
+                    shown
+                });
+                self.update(|snapshot| snapshot.link = link);
                 self.append_log("ready (earlier stage)");
                 self.set_phase(Phase::Ready, None);
             }
@@ -705,6 +715,20 @@ impl Manager {
         };
         if let Some(status) = child.exited() {
             self.child = None;
+            // An earlier stage whose later stage left stops on purpose: it
+            // starts again on the same link, for the later stage to return.
+            if let Some((link, launch)) = self.earlier.as_ref() {
+                if link.take_lost() {
+                    let launch = launch.clone();
+                    self.append_log(&format!(
+                        "the later stage left ({status}); the earlier stage starts again"
+                    ));
+                    return match Group::spawn(&launch, &self.run) {
+                        Ok(child) => self.child = Some(child),
+                        Err(error) => self.fail(error),
+                    };
+                }
+            }
             return self.fail(format!("the engine stopped ({status})"));
         }
         let Some((port, path)) = self.health.clone() else {
