@@ -8,8 +8,7 @@
 //! Python environment under `build/runtime` (`scripts/build-runtime.sh`).
 //! `bin/server` runs `vllm.entrypoints.openai.api_server` on loopback; the
 //! server opens its port only once the model is loaded, so `/health` answering
-//! 200 means ready. vLLM reads GGUF files for the architectures below (its
-//! GGUF loader, through `transformers`); the tokenizer comes from the GGUF.
+//! 200 means ready. vLLM reads a GGUF only for the architectures below.
 
 use crate::engine::LoadRequest;
 use std::path::{Path, PathBuf};
@@ -17,9 +16,10 @@ use std::path::{Path, PathBuf};
 /// GGUF `general.architecture` values this engine runs; the POM's deploy
 /// screen offers the service only for these. Empty = the engine reads no
 /// GGUF and the service is offered for nothing until this is filled.
-pub const ARCHITECTURES: &[&str] = &[
-    "llama", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "gemma2", "gemma3", "phi3",
-];
+/// vLLM 0.34 dropped its generic GGUF loader: only `flint` (NVFP4 GGUF) reads
+/// a GGUF; every other architecture needs the Hugging Face folder
+/// (safetensors), which the POM's deploy catalog does not list yet.
+pub const ARCHITECTURES: &[&str] = &["flint"];
 /// The engine reads images through the deployment's projector (`mmproj_path`).
 pub const VISION: bool = false;
 /// The engine runs a POM layer slice as one stage of a split (feature L6).
@@ -97,18 +97,7 @@ pub fn command(runtime: &Path, request: &LoadRequest, port: u16) -> Result<Launc
             request.gpus.len().to_string(),
         ]);
     }
-    for (key, value) in &request.settings {
-        match (key.as_str(), value) {
-            ("gpu_memory_utilization", serde_json::Value::Number(n)) => {
-                args.extend(["--gpu-memory-utilization".into(), n.to_string()])
-            }
-            ("enforce_eager", serde_json::Value::Bool(true)) => args.push("--enforce-eager".into()),
-            ("kv_cache_dtype", serde_json::Value::String(kind)) if kind != "auto" => {
-                args.extend(["--kv-cache-dtype".into(), kind.clone()])
-            }
-            _ => {}
-        }
-    }
+    args.extend(setting_flags(&request.settings));
     let mut env = vec![
         ("VLLM_NO_USAGE_STATS".into(), "1".into()),
         ("DO_NOT_TRACK".into(), "1".into()),
@@ -126,6 +115,52 @@ pub fn command(runtime: &Path, request: &LoadRequest, port: u16) -> Result<Launc
         health_path: "/health".into(),
         served_model: request.model_label.clone(),
     })
+}
+
+/// The deployment's settings (`settings.rs`) as vLLM flags: a key is the flag
+/// in snake case; `auto`/`none` and `false` leave vLLM's default; the
+/// speculative pair becomes one `--speculative-config`; a tool parser also
+/// turns on automatic tool choice.
+pub fn setting_flags(settings: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    use serde_json::Value;
+    let mut args = Vec::new();
+    for (key, value) in settings {
+        if matches!(
+            key.as_str(),
+            "speculative_method" | "num_speculative_tokens"
+        ) {
+            continue;
+        }
+        let flag = format!("--{}", key.replace('_', "-"));
+        match value {
+            Value::Bool(true) => args.push(flag),
+            Value::String(choice) if choice == "auto" || choice == "none" => {}
+            Value::String(choice) => {
+                args.extend([flag, choice.clone()]);
+                if key == "tool_call_parser" {
+                    args.push("--enable-auto-tool-choice".into());
+                }
+            }
+            Value::Number(number) => args.extend([flag, number.to_string()]),
+            _ => {}
+        }
+    }
+    if let Some(method) = settings
+        .get("speculative_method")
+        .and_then(Value::as_str)
+        .filter(|method| *method != "none")
+    {
+        let tokens = settings
+            .get("num_speculative_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(if method == "mtp" { 1 } else { 4 });
+        let mut config = serde_json::json!({"method": method, "num_speculative_tokens": tokens});
+        if method == "ngram" {
+            config["prompt_lookup_max"] = 4.into();
+        }
+        args.extend(["--speculative-config".into(), config.to_string()]);
+    }
+    args
 }
 
 #[cfg(test)]
@@ -146,5 +181,20 @@ mod tests {
             .env
             .contains(&("CUDA_VISIBLE_DEVICES".into(), "1".into())));
         assert!(!args.contains("key"), "no secret on the command line");
+    }
+
+    #[test]
+    fn settings_become_vllm_flags() {
+        let settings = json!({"enforce_eager": true, "async_scheduling": false, "dtype": "auto",
+            "kv_cache_dtype": "fp8", "max_num_batched_tokens": 8192, "tool_call_parser": "hermes",
+            "speculative_method": "ngram", "num_speculative_tokens": 3});
+        let args = setting_flags(settings.as_object().unwrap()).join(" ");
+        assert!(args.contains("--enforce-eager"));
+        assert!(!args.contains("async"));
+        assert!(!args.contains("--dtype"));
+        assert!(args.contains("--kv-cache-dtype fp8"));
+        assert!(args.contains("--max-num-batched-tokens 8192"));
+        assert!(args.contains("--tool-call-parser hermes --enable-auto-tool-choice"));
+        assert!(args.contains(r#"--speculative-config {"method":"ngram","num_speculative_tokens":3,"prompt_lookup_max":4}"#));
     }
 }
