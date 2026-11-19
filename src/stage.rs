@@ -11,12 +11,14 @@
 //! - every POM frame is the envelope kind `1` (bytes as they are) and a tag:
 //!   `H` + token opens the link (answered `K`), `D` + vLLM frames carries the
 //!   later stage's frames back (answered `U` + the earlier stage's frames);
-//! - an answer holds the earlier stage's frames up to its next *terminal*
-//!   frame - the reply to a call (`REPLY`) or a step of a CPU all-reduce
-//!   (`REDUCE_UP`), or the count of ranks before the later stage (`OFFSET`)
-//!   - when the request carried something that produces one (a call, the
-//!   all-reduce's way back or the startup's `OFFSET` question); a request of sampled tokens only
-//!   (`BROADCAST`) is answered at once, empty.
+//! - the earlier stage's frames come back as answers, in order: the later
+//!   side keeps one empty request (a poll) waiting whenever none of its
+//!   requests is in flight, and the earlier side answers a poll as soon as it
+//!   has a frame (with whatever follows within a millisecond) and a request
+//!   carrying frames at once, with the frames already there. So every frame
+//!   of the earlier stage reaches the later one when it is written, also in
+//!   the middle of a call that runs several steps (vLLM's warm-up). The link
+//!   needs room for two requests in flight (a poll and a request).
 //!
 //! The intermediate tensors travel inside those frames as vLLM writes them,
 //! in the deployment's wire type (`--pipeline-stream-wire-dtype`).
@@ -28,18 +30,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// vLLM stream frame kinds (`stream_pipeline.py`).
+/// vLLM stream frame kinds (`stream_pipeline.py`), for the tests.
 #[cfg(test)]
 const TENSORS: u8 = 1;
 #[cfg(test)]
 const BROADCAST: u8 = 2;
+#[cfg(test)]
 const CALL: u8 = 3;
+#[cfg(test)]
 const REPLY: u8 = 4;
-const REDUCE_UP: u8 = 5;
-const REDUCE_DOWN: u8 = 6;
-/// At startup: the later stage asks (empty), the earlier one answers the
-/// count of ranks before the later stage.
-const OFFSET: u8 = 7;
+
+/// How long an answer keeps gathering the frames that follow its first.
+const GATHER: Duration = Duration::from_millis(1);
 
 /// The POM envelope: the frame's bytes as they are.
 const KIND_BYTES: u8 = 1;
@@ -88,17 +90,6 @@ fn pack(frames: &[Vec<u8>]) -> Vec<u8> {
         out.extend_from_slice(frame);
     }
     out
-}
-
-/// Whether the earlier stage answers these frames with a terminal frame.
-fn expects_terminal(frames: &[&[u8]]) -> bool {
-    frames
-        .iter()
-        .any(|frame| matches!(frame.first(), Some(&CALL) | Some(&REDUCE_DOWN) | Some(&OFFSET)))
-}
-
-fn is_terminal(frame: &[u8]) -> bool {
-    matches!(frame.first(), Some(&REPLY) | Some(&REDUCE_UP) | Some(&OFFSET))
 }
 
 fn envelope(tag: u8, body: &[u8]) -> Vec<u8> {
@@ -186,20 +177,34 @@ fn serve_node(
     let mut from_engine = to_engine.try_clone()?;
     write_frame(&mut node, &envelope(b'K', &[]))?;
 
-    // Requests are read and delivered at once; answers go back in order.
-    let (expect_tx, expect_rx): (Sender<bool>, Receiver<bool>) = channel();
+    // The engine's frames, as it writes them.
+    let (frame_tx, frame_rx) = channel::<Vec<u8>>();
+    thread::spawn(move || {
+        while let Ok(frame) = read_frame(&mut from_engine) {
+            if frame_tx.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    // Requests are read and delivered at once; answers go back in order: a
+    // poll (true) waits for a frame, a request with frames takes what is there.
+    let (poll_tx, poll_rx): (Sender<bool>, Receiver<bool>) = channel();
     let mut answers = node.try_clone()?;
     let writer = thread::spawn(move || -> std::io::Result<()> {
-        for terminal in expect_rx {
+        for poll in poll_rx {
             let mut frames = Vec::new();
-            if terminal {
-                loop {
-                    let frame = read_frame(&mut from_engine)?;
-                    let done = is_terminal(&frame);
-                    frames.push(frame);
-                    if done {
-                        break;
-                    }
+            if poll {
+                match frame_rx.recv() {
+                    Ok(frame) => frames.push(frame),
+                    Err(_) => return Ok(()),
+                }
+            }
+            let until = Instant::now() + if poll { GATHER } else { Duration::ZERO };
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                match frame_rx.recv_timeout(left) {
+                    Ok(frame) => frames.push(frame),
+                    Err(_) => break,
                 }
             }
             write_frame(&mut answers, &envelope(b'U', &pack(&frames)))?;
@@ -210,14 +215,13 @@ fn serve_node(
         if request.len() < 2 || request[0] != KIND_BYTES || request[1] != b'D' {
             break;
         }
-        let frames = frames_in(&request[2..]);
-        let terminal = expects_terminal(&frames);
-        to_engine.write_all(&request[2..])?;
-        if expect_tx.send(terminal).is_err() {
+        let body = &request[2..];
+        to_engine.write_all(body)?;
+        if poll_tx.send(body.is_empty()).is_err() {
             break;
         }
     }
-    drop(expect_tx);
+    drop(poll_tx);
     let _ = writer.join();
     Ok(())
 }
@@ -251,7 +255,15 @@ fn relay_later(engine: TcpStream, prev_port: u16, token: &str) -> std::io::Resul
     }
     let mut from_engine = engine.try_clone()?;
     let mut to_engine = engine;
-    let mut to_node = node.try_clone()?;
+    // The requests in flight; when none is, a poll goes out.
+    let sender = Arc::new(Mutex::new((node.try_clone()?, 0usize)));
+    let send = |sender: &Mutex<(TcpStream, usize)>, body: &[u8]| -> std::io::Result<()> {
+        let mut guard = sender.lock().unwrap_or_else(|poison| poison.into_inner());
+        guard.1 += 1;
+        write_frame(&mut guard.0, &envelope(b'D', body))
+    };
+    send(&sender, &[])?;
+    let answers_sender = Arc::clone(&sender);
     let answers = thread::spawn(move || -> std::io::Result<()> {
         loop {
             let answer = read_frame(&mut node)?;
@@ -259,12 +271,22 @@ fn relay_later(engine: TcpStream, prev_port: u16, token: &str) -> std::io::Resul
                 return Err(std::io::Error::other("stage link: bad answer"));
             }
             to_engine.write_all(&answer[2..])?;
+            let mut guard = answers_sender
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard.1 = guard.1.saturating_sub(1);
+            if guard.1 == 0 {
+                guard.1 = 1;
+                write_frame(&mut guard.0, &envelope(b'D', &[]))?;
+            }
         }
     });
     while let Ok(frame) = read_frame(&mut from_engine) {
-        write_frame(&mut to_node, &envelope(b'D', &pack(&[frame])))?;
+        send(&sender, &pack(&[frame]))?;
     }
-    let _ = to_node.shutdown(Shutdown::Both);
+    if let Ok(guard) = sender.lock() {
+        let _ = guard.0.shutdown(Shutdown::Both);
+    }
     let _ = answers.join();
     Ok(())
 }
@@ -280,20 +302,6 @@ mod tests {
     }
 
     #[test]
-    fn calls_and_the_reduce_way_back_wait_for_a_terminal_and_tokens_do_not() {
-        let call = frame(CALL, b"x");
-        let tokens = frame(BROADCAST, b"t");
-        let down = frame(REDUCE_DOWN, b"r");
-        assert!(expects_terminal(&[call.as_slice()]));
-        assert!(expects_terminal(&[down.as_slice()]));
-        assert!(expects_terminal(&[frame(OFFSET, b"").as_slice()]));
-        assert!(is_terminal(&frame(OFFSET, &[2, 0, 0, 0])));
-        assert!(!expects_terminal(&[tokens.as_slice()]));
-        assert!(is_terminal(&frame(REPLY, b"")) && is_terminal(&frame(REDUCE_UP, b"")));
-        assert!(!is_terminal(&frame(TENSORS, b"")));
-    }
-
-    #[test]
     fn packed_frames_come_back_one_by_one() {
         let frames = vec![frame(TENSORS, b"abc"), frame(REPLY, b"")];
         let packed = pack(&frames);
@@ -301,51 +309,60 @@ mod tests {
         assert_eq!(unpacked, frames);
     }
 
-    /// A fake earlier engine and a fake later engine joined through both
-    /// halves of the link, with a request/answer relay between them that
-    /// stands for the node.
+    /// The node's relay: posts each later request to the earlier side and
+    /// writes the answers back, several requests in flight as the node does.
+    fn node_relay(earlier_port: u16) -> u16 {
+        let relay = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut later, _) = relay.accept().unwrap();
+            let mut node = TcpStream::connect(("127.0.0.1", earlier_port)).unwrap();
+            let mut answers_in = node.try_clone().unwrap();
+            let mut answers_out = later.try_clone().unwrap();
+            thread::spawn(move || {
+                while let Ok(answer) = read_frame(&mut answers_in) {
+                    if write_frame(&mut answers_out, &answer).is_err() {
+                        break;
+                    }
+                }
+            });
+            while let Ok(request) = read_frame(&mut later) {
+                write_frame(&mut node, &request).unwrap();
+            }
+        });
+        relay_port
+    }
+
+    /// One call that runs two steps, as vLLM's warm-up does: each step's
+    /// tensors must reach the later stage before its tokens come back, long
+    /// before the call's reply.
     #[test]
-    fn a_call_crosses_the_link_and_its_tensors_and_reply_come_back() {
-        // The earlier vLLM stage: listens, answers a call with tensors + reply.
+    fn the_steps_inside_a_call_cross_before_its_reply() {
         let earlier_engine = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let inner = earlier_engine.local_addr().unwrap().port();
         thread::spawn(move || {
             let (mut stream, _) = earlier_engine.accept().unwrap();
             let call = read_frame(&mut stream).unwrap();
             assert_eq!(call[0], CALL);
-            write_frame(&mut stream, &frame(TENSORS, b"hidden")).unwrap();
+            for step in [b"step-1", b"step-2"] {
+                write_frame(&mut stream, &frame(TENSORS, step)).unwrap();
+                let tokens = read_frame(&mut stream).unwrap();
+                assert_eq!(tokens[0], BROADCAST);
+            }
             write_frame(&mut stream, &frame(REPLY, b"ok")).unwrap();
-            // Sampled tokens need no answer: the link answers them at once.
-            let tokens = read_frame(&mut stream).unwrap();
-            assert_eq!(tokens[0], BROADCAST);
         });
         let earlier = EarlierLink::serve(inner, "secret-token-0123".into()).unwrap();
-
-        // The node's relay: posts each later frame, answers with one frame.
-        let relay = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let relay_port = relay.local_addr().unwrap().port();
-        let earlier_port = earlier.port;
-        thread::spawn(move || {
-            let (mut later, _) = relay.accept().unwrap();
-            let mut node = TcpStream::connect(("127.0.0.1", earlier_port)).unwrap();
-            while let Ok(request) = read_frame(&mut later) {
-                write_frame(&mut node, &request).unwrap();
-                let answer = read_frame(&mut node).unwrap();
-                write_frame(&mut later, &answer).unwrap();
-            }
-        });
-
-        let inner_later = later_link(relay_port, "secret-token-0123".into()).unwrap();
+        let inner_later =
+            later_link(node_relay(earlier.port), "secret-token-0123".into()).unwrap();
         let mut later_engine = TcpStream::connect(("127.0.0.1", inner_later)).unwrap();
-        write_frame(&mut later_engine, &frame(CALL, b"execute_model")).unwrap();
-        write_frame(&mut later_engine, &frame(BROADCAST, b"7")).unwrap();
         later_engine
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        assert_eq!(
-            read_frame(&mut later_engine).unwrap(),
-            frame(TENSORS, b"hidden")
-        );
+        write_frame(&mut later_engine, &frame(CALL, b"compile_or_warm_up_model")).unwrap();
+        for step in [b"step-1", b"step-2"] {
+            assert_eq!(read_frame(&mut later_engine).unwrap(), frame(TENSORS, step));
+            write_frame(&mut later_engine, &frame(BROADCAST, b"7")).unwrap();
+        }
         assert_eq!(read_frame(&mut later_engine).unwrap(), frame(REPLY, b"ok"));
     }
 }
