@@ -137,7 +137,9 @@ impl LoadRequest {
 
     /// What this engine refuses before it starts anything.
     pub fn check(&self) -> Result<(), String> {
-        if !self.model_path.is_file() {
+        // A GGUF file or a Hugging Face model folder (its `config.json`).
+        let present = self.model_path.is_file() || self.model_path.join("config.json").is_file();
+        if !present {
             return Err(format!(
                 "the model {} is not on this machine",
                 self.model_path.display()
