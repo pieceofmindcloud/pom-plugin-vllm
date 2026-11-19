@@ -717,6 +717,20 @@ mod tests {
     }
 
     #[test]
+    fn a_hugging_face_folder_is_a_model_on_this_machine() {
+        let folder = std::env::temp_dir().join(format!("pom-vllm-folder-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let request = LoadRequest::from_json(&json!({"model_path": folder})).unwrap();
+        assert!(
+            request.check().is_err(),
+            "a folder without config.json is not a model"
+        );
+        fs::write(folder.join("config.json"), "{}").unwrap();
+        assert!(request.check().is_ok());
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
     fn a_child_that_cannot_start_is_an_error_with_its_reason() {
         let base = std::env::temp_dir().join(format!("pom-engine-test-{}", std::process::id()));
         let engine = Engine::start(base.clone()).unwrap();
