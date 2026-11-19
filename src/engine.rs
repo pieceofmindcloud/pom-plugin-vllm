@@ -188,6 +188,8 @@ pub struct Snapshot {
     pub request: Option<LoadRequest>,
     /// The engine server's loopback port and the model name it serves.
     pub engine: Option<(u16, String)>,
+    /// An earlier stage's link for the node (`engine.link`): port and secret.
+    pub link: Option<(u16, String)>,
     pub since: Instant,
 }
 
@@ -200,6 +202,7 @@ impl Snapshot {
             runtime_version: None,
             request: None,
             engine: None,
+            link: None,
             since: Instant::now(),
         }
     }
@@ -350,7 +353,17 @@ impl Engine {
 
     /// `engine.link`: an earlier stage's port and secret (feature L6).
     pub fn link_json(&self) -> Value {
-        json!({"status": "error", "error": "this engine does not run stages"})
+        let snapshot = self.snapshot();
+        match (snapshot.phase, snapshot.link) {
+            (Phase::Ready, Some((port, token))) => {
+                json!({"status": "ready", "port": port, "token": token})
+            }
+            (Phase::Error, _) => json!({"status": "error", "error": snapshot.detail}),
+            (_, None) if snapshot.request.is_some() => {
+                json!({"status": "error", "error": "this machine is not an earlier stage"})
+            }
+            _ => json!({"status": "starting"}),
+        }
     }
 
     pub fn load(&self, request: LoadRequest) -> Result<(), String> {
@@ -590,6 +603,7 @@ impl Manager {
         self.deadline = None;
         self.update(|snapshot| {
             snapshot.engine = None;
+            snapshot.link = None;
             if phase == Phase::Idle {
                 snapshot.request = None;
             }
@@ -615,7 +629,44 @@ impl Manager {
             Ok(port) => port,
             Err(error) => return self.fail(error),
         };
-        let launch = match launch::command(&runtime, &request, port) {
+        // A stage of a split: `link: {}` is the earlier stage, which serves
+        // the node a link; `link: {token, prev_port}` is the later one, the
+        // engine with the API, which reaches the earlier one through it.
+        let mut earlier = None;
+        let launch = match request.link.as_ref() {
+            Some(link) if link.get("prev_port").is_none() => {
+                let inner = match http::free_port() {
+                    Ok(inner) => inner,
+                    Err(error) => return self.fail(error),
+                };
+                match crate::stage::EarlierLink::serve(inner, http::random_hex(24)) {
+                    Ok(served) => earlier = Some((served.port, served.token)),
+                    Err(error) => return self.fail(error),
+                }
+                launch::first_stage_command(&runtime, &request, inner)
+            }
+            Some(link) => {
+                let (Some(prev), Some(token)) = (
+                    link["prev_port"]
+                        .as_u64()
+                        .and_then(|port| u16::try_from(port).ok()),
+                    link["token"].as_str(),
+                ) else {
+                    return self.fail("the link to the earlier stage is incomplete".into());
+                };
+                match crate::stage::later_link(prev, token.to_owned()) {
+                    Ok(inner) => launch::server_command(
+                        &runtime,
+                        &request,
+                        port,
+                        Some(launch::StageRole::Last { prev: inner }),
+                    ),
+                    Err(error) => return self.fail(error),
+                }
+            }
+            None => launch::command(&runtime, &request, port),
+        };
+        let launch = match launch {
             Ok(launch) => launch,
             Err(error) => return self.fail(error),
         };
@@ -629,6 +680,14 @@ impl Manager {
             Some(format!("loading {}", request.model_label)),
         );
         match Group::spawn(&launch, &self.run) {
+            Ok(child) if earlier.is_some() => {
+                // The earlier stage has no API: it is ready once it runs;
+                // the later stage waits on the link while it loads.
+                self.child = Some(child);
+                self.update(|snapshot| snapshot.link = earlier.clone());
+                self.append_log("ready (earlier stage)");
+                self.set_phase(Phase::Ready, None);
+            }
             Ok(child) => {
                 self.child = Some(child);
                 self.health = Some((port, launch.health_path.clone()));

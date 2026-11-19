@@ -23,7 +23,7 @@ while (($# > 0)); do
   esac
 done
 
-if [[ "${VLLM_FROM_SOURCE:-0}" == 1 && "$source_dir" == "$root/build/runtime-src" ]]; then
+if [[ "$source_dir" == "$root/build/runtime-src" ]]; then
   if [[ ! -d "$source_dir/.git" ]]; then
     git clone --filter=blob:none "$ENGINE_REPOSITORY" "$source_dir"
   fi
@@ -53,6 +53,22 @@ uv pip install --quiet --python "$python_bin" --break-system-packages \
 python_bin="$(readlink -f "$python_bin")"
 rm -f "$staging"/python/cpython-*-gnu 2>/dev/null || true
 python_rel="${python_bin#"$staging"/}"
+# The fork's changes over the release: its Python files, laid over the wheel.
+site="$("$python_bin" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+git -C "$source_dir" fetch --quiet origin "refs/tags/$ENGINE_BASE_TAG:refs/tags/$ENGINE_BASE_TAG" 2>/dev/null || true
+changed="$(git -C "$source_dir" diff --name-only --diff-filter=AM "$ENGINE_BASE_TAG" "$ENGINE_COMMIT" -- vllm)"
+for file in $changed; do
+  [[ "$file" == *.py ]] || { printf 'build-runtime: the fork changes %s, which is not Python\n' "$file" >&2; exit 3; }
+  install -D -m 0644 <(git -C "$source_dir" show "$ENGINE_COMMIT:$file") "$site/$file"
+done
+printf 'build-runtime: %s fork file(s) over vllm %s\n' "$(printf '%s\n' $changed | grep -c .)" "$version"
+cat > "$staging/bin/stage" <<SH
+#!/bin/sh
+# An earlier stage of a model split across machines (the fork's stream pipeline).
+here="\$(cd "\$(dirname "\$0")/.." && pwd -P)"
+exec "\$here/$python_rel" -m vllm.v1.executor.pipeline_stage "\$@"
+SH
+chmod +x "$staging/bin/stage"
 cat > "$staging/bin/server" <<SH
 #!/bin/sh
 # vLLM's OpenAI-compatible server from this runtime.

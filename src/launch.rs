@@ -58,12 +58,12 @@ pub const HF_ARCHITECTURES: &[&str] = &[
 /// The engine reads images through the deployment's projector (`mmproj_path`).
 pub const VISION: bool = false;
 /// The engine runs a POM layer slice as one stage of a split (feature L6).
-pub const STAGES: bool = false;
+pub const STAGES: bool = true;
 /// Architectures whose stages this engine cuts itself from the whole model
 /// (`range` in `engine.load`, announced as `stage_ranges`). Leave empty when
 /// the engine reads the node's header-only virtual slice instead (a llama.cpp
 /// derivative with the external tensor data loader).
-pub const STAGE_RANGES: &[&str] = &[];
+pub const STAGE_RANGES: &[&str] = HF_ARCHITECTURES;
 /// POM settings that apply to this engine's deployments (`pom_settings`).
 pub const POM_SETTINGS: &[&str] = &[];
 /// How long a model may take to load before the load is an error.
@@ -107,6 +107,144 @@ pub fn runtime_version(runtime: &Path) -> Option<String> {
     let text = std::fs::read_to_string(runtime.join("RUNTIME.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     value["version"].as_str().map(str::to_owned)
+}
+
+/// This machine's part of a model split across machines (the fork's stream
+/// pipeline, two stages): the earlier stage listens for the later one on
+/// `listen`; the later stage (the engine with the API) reaches the earlier
+/// one through `prev`. Both are loopback ports of this plugin's link
+/// (`crate::stage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageRole {
+    First { listen: u16 },
+    Last { prev: u16 },
+}
+
+/// The engine options both stages share, so they build the same model.
+fn engine_args(request: &LoadRequest, stage: bool) -> Vec<String> {
+    let mut args = vec![
+        "--max-model-len".into(),
+        request.context.to_string(),
+        "--max-num-seqs".into(),
+        request.sessions.max(1).to_string(),
+        "--enable-prefix-caching".into(),
+    ];
+    if request.gpus.len() > 1 {
+        args.extend([
+            "--tensor-parallel-size".into(),
+            request.gpus.len().to_string(),
+        ]);
+    }
+    let mut settings = request.settings.clone();
+    if stage {
+        // The API's options and what one stage alone would decide differently.
+        for key in [
+            "tool_call_parser",
+            "reasoning_parser",
+            "speculative_method",
+            "num_speculative_tokens",
+            "async_scheduling",
+        ] {
+            settings.remove(key);
+        }
+    }
+    args.extend(setting_flags(&settings));
+    args
+}
+
+fn stage_args(request: &LoadRequest, role: StageRole) -> Result<Vec<String>, String> {
+    let (start, end) = request
+        .range
+        .ok_or("a vLLM stage needs the layer range of the whole model")?;
+    let mut args = vec![
+        "--pipeline-parallel-size".into(),
+        "2".into(),
+        "--pipeline-stream-layers".into(),
+        format!("{start}:{}", end + 1),
+        "--pipeline-stream-wire-dtype".into(),
+        "float16".into(),
+    ];
+    match role {
+        StageRole::First { listen } => args.extend([
+            "--pipeline-stream-stage".into(),
+            "0".into(),
+            "--pipeline-stream-listen".into(),
+            format!("127.0.0.1:{listen}"),
+        ]),
+        StageRole::Last { prev } => args.extend([
+            "--pipeline-stream-stage".into(),
+            "1".into(),
+            "--pipeline-stream-prev".into(),
+            format!("127.0.0.1:{prev}"),
+        ]),
+    }
+    Ok(args)
+}
+
+fn engine_env(request: &LoadRequest) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("VLLM_NO_USAGE_STATS".into(), "1".into()),
+        ("DO_NOT_TRACK".into(), "1".into()),
+        ("HF_HUB_OFFLINE".into(), "1".into()),
+    ];
+    if !request.gpus.is_empty() {
+        let gpus: Vec<String> = request.gpus.iter().map(u32::to_string).collect();
+        env.push(("CUDA_VISIBLE_DEVICES".into(), gpus.join(",")));
+        env.push(("HIP_VISIBLE_DEVICES".into(), gpus.join(",")));
+    }
+    env
+}
+
+/// The earlier stage: no API, only its layers and the stream to the later one.
+pub fn first_stage_command(
+    runtime: &Path,
+    request: &LoadRequest,
+    listen: u16,
+) -> Result<Launch, String> {
+    let mut args = vec![request.model_path.display().to_string()];
+    args.extend(engine_args(request, true));
+    args.extend(stage_args(request, StageRole::First { listen })?);
+    Ok(Launch {
+        program: runtime.join("bin/stage"),
+        args,
+        env: engine_env(request),
+        health_path: String::new(),
+        served_model: request.model_label.clone(),
+    })
+}
+
+/// The whole model, or the later stage of a split (`stage`): the API server.
+pub fn server_command(
+    runtime: &Path,
+    request: &LoadRequest,
+    port: u16,
+    stage: Option<StageRole>,
+) -> Result<Launch, String> {
+    let mut launch = command(runtime, request, port)?;
+    if let Some(role) = stage {
+        // Rebuilt with the stage-safe engine options and the stage's own.
+        let mut args = vec![
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+            "--model".into(),
+            request.model_path.display().to_string(),
+            "--served-model-name".into(),
+            request.model_label.clone(),
+            "--disable-log-requests".into(),
+        ];
+        args.extend(engine_args(request, true));
+        for key in ["tool_call_parser", "reasoning_parser"] {
+            if let Some(value) = request.settings.get(key) {
+                let one = serde_json::Map::from_iter([(key.to_string(), value.clone())]);
+                args.extend(setting_flags(&one));
+            }
+        }
+        args.extend(stage_args(request, role)?);
+        launch.args = args;
+    }
+    Ok(launch)
 }
 
 pub fn command(runtime: &Path, request: &LoadRequest, port: u16) -> Result<Launch, String> {
@@ -216,6 +354,37 @@ mod tests {
             .env
             .contains(&("CUDA_VISIBLE_DEVICES".into(), "1".into())));
         assert!(!args.contains("key"), "no secret on the command line");
+    }
+
+    #[test]
+    fn the_two_stages_of_a_split_share_the_model_options_and_cut_their_layers() {
+        let request = LoadRequest::from_json(&json!({
+            "model_path": "/models/qwen", "n_ctx": 4096,
+            "range": {"start_layer": 0, "end_layer": 13},
+            "settings": {"tool_call_parser": "hermes", "enforce_eager": true}
+        }))
+        .unwrap();
+        let first = first_stage_command(Path::new("/rt"), &request, 47000).unwrap();
+        let args = first.args.join(" ");
+        assert!(first.program.ends_with("bin/stage"));
+        assert!(args.starts_with("/models/qwen "));
+        assert!(args.contains("--pipeline-stream-stage 0 --pipeline-stream-listen 127.0.0.1:47000"));
+        assert!(args.contains("--pipeline-stream-layers 0:14"));
+        assert!(args.contains("--enforce-eager") && !args.contains("tool-call"));
+        let mut last = request.clone();
+        last.range = Some((14, 27));
+        let server = server_command(
+            Path::new("/rt"),
+            &last,
+            8000,
+            Some(StageRole::Last { prev: 47001 }),
+        )
+        .unwrap();
+        let args = server.args.join(" ");
+        assert!(args.contains("--pipeline-stream-stage 1 --pipeline-stream-prev 127.0.0.1:47001"));
+        assert!(args.contains("--pipeline-stream-layers 14:28"));
+        assert!(args.contains("--tool-call-parser hermes --enable-auto-tool-choice"));
+        assert!(args.contains("--max-model-len 4096"));
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod engine;
 mod http;
 pub mod launch;
 mod settings;
+mod stage;
 
 use context::Context;
 use serde_json::{json, Value};
