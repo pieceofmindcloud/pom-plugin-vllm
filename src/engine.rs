@@ -249,6 +249,7 @@ impl Snapshot {
             "version": self.runtime_version,
             "detail": detail.map(|text| text.chars().take(190).collect::<String>()),
             "architectures": launch::ARCHITECTURES,
+            "hf_architectures": launch::HF_ARCHITECTURES,
             "settings": crate::settings::schema(),
         });
         if launch::STAGES {

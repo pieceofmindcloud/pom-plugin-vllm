@@ -21,6 +21,40 @@ use std::path::{Path, PathBuf};
 /// a POM GGUF deployment is not, so no GGUF is offered: vLLM needs the Hugging
 /// Face folder (safetensors), which the POM's deploy catalog does not list yet.
 pub const ARCHITECTURES: &[&str] = &[];
+/// Hugging Face `model_type`s of the model folders (safetensors) vLLM runs
+/// whole: the POM offers a folder for this engine when its `config.json`
+/// names one of these (`hf_architectures` of the service).
+pub const HF_ARCHITECTURES: &[&str] = &[
+    "llama",
+    "mistral",
+    "mistral3",
+    "mixtral",
+    "qwen2",
+    "qwen2_moe",
+    "qwen3",
+    "qwen3_moe",
+    "qwen3_next",
+    "qwen3_5",
+    "qwen3_5_moe",
+    "qwen4_exp",
+    "gemma2",
+    "gemma3",
+    "gemma3_text",
+    "gemma4",
+    "gemma4_text",
+    "deepseek_v2",
+    "deepseek_v3",
+    "deepseek_v32",
+    "deepseek_v4",
+    "deepseek_v41",
+    "glm4",
+    "glm4_moe",
+    "gpt_oss",
+    "phi3",
+    "minimax_m2",
+    "kimi_k2",
+    "flint",
+];
 /// The engine reads images through the deployment's projector (`mmproj_path`).
 pub const VISION: bool = false;
 /// The engine runs a POM layer slice as one stage of a split (feature L6).
