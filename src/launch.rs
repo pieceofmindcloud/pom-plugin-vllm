@@ -16,10 +16,11 @@ use std::path::{Path, PathBuf};
 /// GGUF `general.architecture` values this engine runs; the POM's deploy
 /// screen offers the service only for these. Empty = the engine reads no
 /// GGUF and the service is offered for nothing until this is filled.
-/// vLLM 0.34 dropped its generic GGUF loader: only `flint` (NVFP4 GGUF) reads
-/// a GGUF; every other architecture needs the Hugging Face folder
-/// (safetensors), which the POM's deploy catalog does not list yet.
-pub const ARCHITECTURES: &[&str] = &["flint"];
+/// vLLM 0.34 dropped its generic GGUF loader. The one GGUF it still reads
+/// (`flint`) must be NVFP4 and sit in a folder beside its `config.json`, which
+/// a POM GGUF deployment is not, so no GGUF is offered: vLLM needs the Hugging
+/// Face folder (safetensors), which the POM's deploy catalog does not list yet.
+pub const ARCHITECTURES: &[&str] = &[];
 /// The engine reads images through the deployment's projector (`mmproj_path`).
 pub const VISION: bool = false;
 /// The engine runs a POM layer slice as one stage of a split (feature L6).
