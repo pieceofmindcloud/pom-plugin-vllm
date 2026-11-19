@@ -13,8 +13,9 @@
 //!   later stage's frames back (answered `U` + the earlier stage's frames);
 //! - an answer holds the earlier stage's frames up to its next *terminal*
 //!   frame - the reply to a call (`REPLY`) or a step of a CPU all-reduce
-//!   (`REDUCE_UP`) - when the request carried something that produces one (a
-//!   call or the all-reduce's way back); a request of sampled tokens only
+//!   (`REDUCE_UP`), or the count of ranks before the later stage (`OFFSET`)
+//!   - when the request carried something that produces one (a call, the
+//!   all-reduce's way back or the startup's `OFFSET` question); a request of sampled tokens only
 //!   (`BROADCAST`) is answered at once, empty.
 //!
 //! The intermediate tensors travel inside those frames as vLLM writes them,
@@ -36,6 +37,9 @@ const CALL: u8 = 3;
 const REPLY: u8 = 4;
 const REDUCE_UP: u8 = 5;
 const REDUCE_DOWN: u8 = 6;
+/// At startup: the later stage asks (empty), the earlier one answers the
+/// count of ranks before the later stage.
+const OFFSET: u8 = 7;
 
 /// The POM envelope: the frame's bytes as they are.
 const KIND_BYTES: u8 = 1;
@@ -90,11 +94,11 @@ fn pack(frames: &[Vec<u8>]) -> Vec<u8> {
 fn expects_terminal(frames: &[&[u8]]) -> bool {
     frames
         .iter()
-        .any(|frame| matches!(frame.first(), Some(&CALL) | Some(&REDUCE_DOWN)))
+        .any(|frame| matches!(frame.first(), Some(&CALL) | Some(&REDUCE_DOWN) | Some(&OFFSET)))
 }
 
 fn is_terminal(frame: &[u8]) -> bool {
-    matches!(frame.first(), Some(&REPLY) | Some(&REDUCE_UP))
+    matches!(frame.first(), Some(&REPLY) | Some(&REDUCE_UP) | Some(&OFFSET))
 }
 
 fn envelope(tag: u8, body: &[u8]) -> Vec<u8> {
@@ -282,6 +286,8 @@ mod tests {
         let down = frame(REDUCE_DOWN, b"r");
         assert!(expects_terminal(&[call.as_slice()]));
         assert!(expects_terminal(&[down.as_slice()]));
+        assert!(expects_terminal(&[frame(OFFSET, b"").as_slice()]));
+        assert!(is_terminal(&frame(OFFSET, &[2, 0, 0, 0])));
         assert!(!expects_terminal(&[tokens.as_slice()]));
         assert!(is_terminal(&frame(REPLY, b"")) && is_terminal(&frame(REDUCE_UP, b"")));
         assert!(!is_terminal(&frame(TENSORS, b"")));
