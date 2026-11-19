@@ -303,7 +303,7 @@ pub fn setting_flags(settings: &serde_json::Map<String, serde_json::Value>) -> V
     for (key, value) in settings {
         if matches!(
             key.as_str(),
-            "speculative_method" | "num_speculative_tokens"
+            "speculative_method" | "num_speculative_tokens" | "ngram_table"
         ) {
             continue;
         }
@@ -320,6 +320,11 @@ pub fn setting_flags(settings: &serde_json::Map<String, serde_json::Value>) -> V
             Value::Number(number) => args.extend([flag, number.to_string()]),
             _ => {}
         }
+    }
+    match settings.get("ngram_table").and_then(Value::as_str) {
+        Some("ram") => args.extend(["--engram-config".into(), r#"{"cpu_offload":true}"#.into()]),
+        Some("disk") => args.extend(["--engram-config".into(), r#"{"disk_offload":true}"#.into()]),
+        _ => {}
     }
     if let Some(method) = settings
         .get("speculative_method")
@@ -401,8 +406,10 @@ mod tests {
     fn settings_become_vllm_flags() {
         let settings = json!({"enforce_eager": true, "async_scheduling": false, "dtype": "auto",
             "kv_cache_dtype": "fp8", "max_num_batched_tokens": 8192, "tool_call_parser": "hermes",
-            "speculative_method": "ngram", "num_speculative_tokens": 3});
+            "speculative_method": "ngram", "num_speculative_tokens": 3, "ngram_table": "disk"});
         let args = setting_flags(settings.as_object().unwrap()).join(" ");
+        assert!(args.contains(r#"--engram-config {"disk_offload":true}"#));
+        assert!(!args.contains("--ngram-table"));
         assert!(args.contains("--enforce-eager"));
         assert!(!args.contains("async"));
         assert!(!args.contains("--dtype"));
