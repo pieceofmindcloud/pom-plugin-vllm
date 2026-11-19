@@ -61,19 +61,23 @@ pub fn all() -> Vec<Setting> {
             ("Concurrent sequences", "Sequences decoded together; empty uses the deployment's sessions."),
             ("Sequências simultâneas", "Sequências decodificadas juntas; vazio usa as sessões da implantação."),
             Some(1.0), Some(2048.0), &[]),
-        setting("dtype", "select",
+        setting("dtype", "enum",
             ("Weights type", "Compute type of the weights and activations."),
             ("Tipo dos pesos", "Tipo de cálculo dos pesos e ativações."),
             None, None, &["auto", "bfloat16", "float16", "float32"]),
-        setting("quantization", "select",
+        setting("quantization", "enum",
             ("Quantization", "Quantization method of the weights; auto reads it from the model."),
             ("Quantização", "Método de quantização dos pesos; auto lê do modelo."),
             None, None, &["auto", "fp8", "awq", "gptq", "compressed-tensors", "bitsandbytes", "gguf", "mxfp4"]),
-        setting("kv_cache_dtype", "select",
-            ("KV cache type", "auto keeps the model's type; fp8 halves the KV cache."),
-            ("Tipo do cache KV", "auto mantém o tipo do modelo; fp8 reduz o cache KV à metade."),
-            None, None, &["auto", "fp8", "fp8_e4m3", "fp8_e5m2"]),
-        setting("block_size", "select",
+        setting("kv_cache_dtype", "enum",
+            ("KV cache type", "auto keeps the model's type; fp8 and the per-token-head types halve the KV cache, the 4 and 3 bit ones (int4, nvfp4, turboquant, octave, ultraquant) cut it to about a quarter. nvfp4 needs a Blackwell GPU; the _ds_mla types are for MLA models only."),
+            ("Tipo do cache KV", "auto mantém o tipo do modelo; fp8 e os tipos por token e cabeça reduzem o cache KV à metade, os de 4 e 3 bits (int4, nvfp4, turboquant, octave, ultraquant) a cerca de um quarto. nvfp4 exige GPU Blackwell; os _ds_mla são só para modelos MLA."),
+            None, None, &["auto", "float16", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2", "fp8_inc",
+                "fp8_per_token_head", "int8_per_token_head", "int4_per_token_head", "nvfp4", "nvfp4_4over6",
+                "turboquant_k8v4", "turboquant_4bit_nc", "turboquant_k3v4_nc", "turboquant_3bit_nc",
+                "octave_k3v4", "octave_k3v3", "octave_k3v3_compact", "ultraquant_4bit",
+                "fp8_ds_mla", "nvfp4_ds_mla"]),
+        setting("block_size", "enum",
             ("KV block size", "Tokens per KV cache block."),
             ("Tamanho do bloco KV", "Tokens por bloco do cache KV."),
             None, None, &["auto", "8", "16", "32", "64", "128"]),
@@ -97,15 +101,15 @@ pub fn all() -> Vec<Setting> {
             ("Trust model code", "Run the Python code a model folder ships (needed by some architectures)."),
             ("Confiar no código do modelo", "Executa o código Python que a pasta do modelo traz (necessário em algumas arquiteturas)."),
             None, None, &[]),
-        setting("tool_call_parser", "select",
+        setting("tool_call_parser", "enum",
             ("Tool call parser", "Turns the model's tool calls into OpenAI tool calls."),
             ("Parser de chamadas de ferramenta", "Converte as chamadas de ferramenta do modelo em tool calls OpenAI."),
             None, None, &["none", "hermes", "qwen3_coder", "qwen3_xml", "llama3_json", "mistral", "deepseek_v3", "openai", "pythonic"]),
-        setting("reasoning_parser", "select",
+        setting("reasoning_parser", "enum",
             ("Reasoning parser", "Separates the model's reasoning from the answer."),
             ("Parser de raciocínio", "Separa o raciocínio do modelo da resposta."),
             None, None, &["none", "qwen3", "deepseek_r1", "gpt_oss", "glm45"]),
-        setting("speculative_method", "select",
+        setting("speculative_method", "enum",
             ("Speculative decoding", "Drafts tokens to verify in one step: ngram (prompt lookup) or the model's MTP head."),
             ("Decodificação especulativa", "Rascunha tokens verificados num passo: ngram (busca no prompt) ou a cabeça MTP do modelo."),
             None, None, &["none", "ngram", "mtp"]),
@@ -167,7 +171,7 @@ pub fn select(values: &Value) -> Map<String, Value> {
                 "integer" => value.as_i64().is_some_and(|number| in_range(number as f64)),
                 "number" => value.as_f64().is_some_and(in_range),
                 "boolean" => value.is_boolean(),
-                "select" => value
+                "enum" => value
                     .as_str()
                     .is_some_and(|choice| setting.options.contains(&choice)),
                 _ => false,
@@ -184,9 +188,9 @@ mod tests {
     #[test]
     fn every_setting_has_both_languages_and_a_known_type() {
         for setting in all() {
-            assert!(["number", "integer", "boolean", "select"].contains(&setting.kind));
+            assert!(["number", "integer", "boolean", "enum"].contains(&setting.kind));
             assert!(!setting.en.0.is_empty() && !setting.pt.0.is_empty());
-            assert_eq!(setting.kind == "select", !setting.options.is_empty());
+            assert_eq!(setting.kind == "enum", !setting.options.is_empty());
         }
     }
 
