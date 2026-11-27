@@ -1,7 +1,7 @@
 {
   "schema": "pom-plugin-ui/v1",
   "plugin_code": "vllm",
-  "lifecycle": "resident",
+  "lifecycle": "on_demand",
   "icon_image": "ui/icon.png",
   "description": {
     "en": "Serves Hugging Face models on this node with the vLLM engine (CUDA, tensor parallelism across the machine's GPUs) and can split a model in two stages across machines.",
@@ -23,17 +23,7 @@
     ],
     "reference": []
   },
-  "menu": [
-    {
-      "id": "vllm",
-      "label": {
-        "en": "vLLM",
-        "pt-BR": "vLLM"
-      },
-      "icon": "cpu",
-      "to": "/main"
-    }
-  ],
+  "menu": [],
   "routes": [
     {
       "path": "/main",
