@@ -4,8 +4,8 @@
   "lifecycle": "resident",
   "icon_image": "ui/icon.png",
   "description": {
-    "en": "Runs models on the vLLM inference engine.",
-    "pt-BR": "Executa modelos no motor de inferência vLLM."
+    "en": "Serves Hugging Face models on this node with the vLLM engine (CUDA, tensor parallelism across the machine's GPUs) and can split a model in two stages across machines.",
+    "pt-BR": "Serve modelos Hugging Face neste nó com o motor vLLM (CUDA, paralelismo de tensor nas GPUs da máquina) e pode dividir um modelo em dois estágios entre máquinas."
   },
   "screenshots": [
     "docs/screenshots/main.png"
