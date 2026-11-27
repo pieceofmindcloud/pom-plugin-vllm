@@ -190,6 +190,10 @@ fn engine_env(request: &LoadRequest) -> Vec<(String, String)> {
         ("HF_HUB_OFFLINE".into(), "1".into()),
     ];
     if !request.gpus.is_empty() {
+        // The POM numbers GPUs like the driver and nvidia-smi (PCI bus order);
+        // CUDA's default puts the fastest first, so on a node with mixed GPUs
+        // the same index would pick another card.
+        env.push(("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into()));
         let gpus: Vec<String> = request.gpus.iter().map(u32::to_string).collect();
         env.push(("CUDA_VISIBLE_DEVICES".into(), gpus.join(",")));
         env.push(("HIP_VISIBLE_DEVICES".into(), gpus.join(",")));
@@ -274,16 +278,7 @@ pub fn command(runtime: &Path, request: &LoadRequest, port: u16) -> Result<Launc
         ]);
     }
     args.extend(setting_flags(&request.settings));
-    let mut env = vec![
-        ("VLLM_NO_USAGE_STATS".into(), "1".into()),
-        ("DO_NOT_TRACK".into(), "1".into()),
-        ("HF_HUB_OFFLINE".into(), "1".into()),
-    ];
-    if !request.gpus.is_empty() {
-        let gpus: Vec<String> = request.gpus.iter().map(u32::to_string).collect();
-        env.push(("CUDA_VISIBLE_DEVICES".into(), gpus.join(",")));
-        env.push(("HIP_VISIBLE_DEVICES".into(), gpus.join(",")));
-    }
+    let env = engine_env(request);
     Ok(Launch {
         program: runtime.join("bin/server"),
         args,
@@ -366,6 +361,9 @@ mod tests {
         assert!(launch
             .env
             .contains(&("CUDA_VISIBLE_DEVICES".into(), "1".into())));
+        assert!(launch
+            .env
+            .contains(&("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into())));
         assert!(!args.contains("key"), "no secret on the command line");
     }
 
