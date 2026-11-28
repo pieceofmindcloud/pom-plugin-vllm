@@ -67,6 +67,7 @@ pub fn write_frame(stream: &mut impl Write, body: &[u8]) -> std::io::Result<()> 
 }
 
 /// The vLLM frames packed in `bytes` (each `u32` length + payload).
+#[cfg(test)]
 fn frames_in(bytes: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut offset = 0;
@@ -230,7 +231,11 @@ fn serve_node(
     };
     let ends = |state: &Mutex<LinkState>| {
         let mut guard = locked(state);
-        if guard.current.as_ref().is_some_and(|(open, _, _)| *open == session) {
+        if guard
+            .current
+            .as_ref()
+            .is_some_and(|(open, _, _)| *open == session)
+        {
             guard.close_current();
         }
     };
@@ -441,8 +446,7 @@ mod tests {
             write_frame(&mut stream, &frame(REPLY, b"ok")).unwrap();
         });
         let earlier = EarlierLink::serve(inner, "secret-token-0123".into()).unwrap();
-        let inner_later =
-            later_link(node_relay(earlier.port), "secret-token-0123".into()).unwrap();
+        let inner_later = later_link(node_relay(earlier.port), "secret-token-0123".into()).unwrap();
         let mut later_engine = TcpStream::connect(("127.0.0.1", inner_later)).unwrap();
         later_engine
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -472,11 +476,17 @@ mod tests {
         };
         let first = hello(link.port);
         let (mut old_engine, _) = engine.accept().unwrap();
-        old_engine.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        old_engine
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         // The later stage comes back while the first connection still looks open.
         let mut second = hello_after_accept(&engine, link.port, &hello);
         let mut byte = [0u8; 1];
-        assert_eq!(old_engine.read(&mut byte).unwrap(), 0, "the old engine stream is closed");
+        assert_eq!(
+            old_engine.read(&mut byte).unwrap(),
+            0,
+            "the old engine stream is closed"
+        );
         assert!(link.take_lost());
         drop(first);
         let (mut new_engine, _) = second.1;

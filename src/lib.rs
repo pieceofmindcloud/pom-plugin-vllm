@@ -149,9 +149,14 @@ impl Plugin {
             // reaches this file.
             "rpc.logs" => {
                 if request["profile"] != "admin" && request["profile"] != "worker" {
-                    return Ok(json!({"error": "only an admin or this machine's worker reads the engine log"}));
+                    return Ok(
+                        json!({"error": "only an admin or this machine's worker reads the engine log"}),
+                    );
                 }
-                let lines = request["params"]["lines"].as_u64().unwrap_or(300).clamp(1, 2000) as usize;
+                let lines = request["params"]["lines"]
+                    .as_u64()
+                    .unwrap_or(300)
+                    .clamp(1, 2000) as usize;
                 match &self.engine {
                     Ok(engine) => Ok(json!({"lines": engine.log_tail(lines)})),
                     Err(error) => Ok(json!({"lines": [format!("engine unavailable: {error}")]})),
@@ -315,7 +320,9 @@ mod tests {
             .query(&json!({"operation": "rpc.logs", "profile": "visitor", "params": {}}))
             .unwrap();
         assert!(refused["error"].is_string());
-        let services = plugin.query(&json!({"operation": "host.services"})).unwrap();
+        let services = plugin
+            .query(&json!({"operation": "host.services"}))
+            .unwrap();
         if let Some(service) = services["services"].get(0) {
             assert_eq!(service["logs"], true);
         }

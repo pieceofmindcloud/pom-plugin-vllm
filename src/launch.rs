@@ -413,7 +413,8 @@ mod tests {
         let args = setting_flags(settings.as_object().unwrap()).join(" ");
         assert!(args.contains(r#"--engram-config {"disk_offload":true}"#));
         assert!(!args.contains("--ngram-table"));
-        let replicated = setting_flags(json!({"vision_encoder": "replicated"}).as_object().unwrap()).join(" ");
+        let replicated =
+            setting_flags(json!({"vision_encoder": "replicated"}).as_object().unwrap()).join(" ");
         assert_eq!(replicated, "--mm-encoder-tp-mode data");
         let off = setting_flags(json!({"vision_encoder": "off"}).as_object().unwrap()).join(" ");
         assert_eq!(off, "--language-model-only");
