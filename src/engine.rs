@@ -434,7 +434,10 @@ impl Group {
             .current_dir(run)
             .env_clear()
             .envs(
-                ["PATH", "HOME"]
+                // TMPDIR too: under the POM sandbox `/tmp` is out of reach and
+                // the host points TMPDIR at the plugin's own folder (Triton's
+                // gcc writes its temporary files there).
+                ["PATH", "HOME", "TMPDIR"]
                     .iter()
                     .filter_map(|key| std::env::var(key).ok().map(|value| (*key, value))),
             )

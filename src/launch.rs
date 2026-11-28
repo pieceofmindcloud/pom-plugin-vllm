@@ -76,7 +76,7 @@ pub const RUNTIME_ENV: &str = "POM_VLLM_RUNTIME_DIR";
 pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<String>,
-    /// Added to a cleared environment (`PATH` and `HOME` are kept).
+    /// Added to a cleared environment (`PATH`, `HOME` and `TMPDIR` are kept).
     pub env: Vec<(String, String)>,
     /// A GET that answers 200 once the model is loaded.
     pub health_path: String,
