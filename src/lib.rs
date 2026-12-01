@@ -37,6 +37,17 @@ const MAX_RECENT: usize = 20;
 
 include!(concat!(env!("OUT_DIR"), "/ui_assets.rs"));
 
+/// A Unix-style absolute path made absolute on this platform too: Windows
+/// needs a drive before the root.
+#[cfg(test)]
+pub(crate) fn test_abs(path: &str) -> String {
+    if cfg!(windows) {
+        format!("C:{path}")
+    } else {
+        path.to_string()
+    }
+}
+
 /// The symbol `pom-plugin-host` resolves from the manifest's `plugin_code`.
 ///
 /// # Safety
@@ -335,14 +346,17 @@ mod tests {
             .query(&json!({
                 "operation": "host.configure",
                 "gateway": {"openai_base_url": "http://127.0.0.1:8080/v1", "api_key": "sk-secret"},
-                "workspace_root": "/data/workspace"
+                "workspace_root": test_abs("/data/workspace")
             }))
             .unwrap();
         let status = plugin.query(&json!({"operation": "rpc.status"})).unwrap();
         assert_eq!(status["context"]["gateway"], true);
         assert_eq!(
             status["workspace_state"],
-            format!("/data/workspace/.{PLUGIN_CODE}")
+            std::path::Path::new(&test_abs("/data/workspace"))
+                .join(format!(".{PLUGIN_CODE}"))
+                .display()
+                .to_string()
         );
         assert!(!status.to_string().contains("sk-secret"));
     }

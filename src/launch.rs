@@ -351,12 +351,14 @@ mod tests {
 
     #[test]
     fn the_server_listens_on_loopback_on_the_given_port() {
-        let request =
-            LoadRequest::from_json(&json!({"model_path": "/models/m.gguf", "gpus": [1]})).unwrap();
+        let request = LoadRequest::from_json(
+            &json!({"model_path": crate::test_abs("/models/m.gguf"), "gpus": [1]}),
+        )
+        .unwrap();
         let launch = command(Path::new("/rt"), &request, 4242).unwrap();
         let args = launch.args.join(" ");
         assert!(args.contains("--host 127.0.0.1 --port 4242"));
-        assert!(args.contains("--model /models/m.gguf"));
+        assert!(args.contains(&format!("--model {}", crate::test_abs("/models/m.gguf"))));
         assert!(args.contains("--enable-prefix-caching"));
         assert!(launch
             .env
@@ -370,7 +372,7 @@ mod tests {
     #[test]
     fn the_two_stages_of_a_split_share_the_model_options_and_cut_their_layers() {
         let request = LoadRequest::from_json(&json!({
-            "model_path": "/models/qwen", "n_ctx": 4096, "gpus": [1, 0],
+            "model_path": crate::test_abs("/models/qwen"), "n_ctx": 4096, "gpus": [1, 0],
             "range": {"start_layer": 0, "end_layer": 13},
             "settings": {"tool_call_parser": "hermes", "enforce_eager": true}
         }))
@@ -378,7 +380,7 @@ mod tests {
         let first = first_stage_command(Path::new("/rt"), &request, 47000).unwrap();
         let args = first.args.join(" ");
         assert!(first.program.ends_with("bin/stage"));
-        assert!(args.starts_with("/models/qwen "));
+        assert!(args.starts_with(&format!("{} ", crate::test_abs("/models/qwen"))));
         assert!(args.contains("--pipeline-stream-stage 0 --pipeline-stream-listen 127.0.0.1:47000"));
         assert!(args.contains("--pipeline-stream-layers 0:14"));
         assert!(args.contains("--enforce-eager") && !args.contains("tool-call"));

@@ -281,9 +281,7 @@ pub fn request(
 /// A random hex secret from the system's generator.
 pub fn random_hex(bytes: usize) -> String {
     let mut buffer = vec![0u8; bytes];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut buffer))
-        .is_ok();
+    let filled = getrandom::getrandom(&mut buffer).is_ok();
     assert!(filled, "the system's random generator is not readable");
     buffer.iter().map(|byte| format!("{byte:02x}")).collect()
 }

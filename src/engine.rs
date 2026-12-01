@@ -770,7 +770,9 @@ mod tests {
 
     #[test]
     fn a_load_request_is_read_with_safe_defaults() {
-        let request = LoadRequest::from_json(&json!({"model_path": "/m/model.gguf"})).unwrap();
+        let request =
+            LoadRequest::from_json(&json!({"model_path": crate::test_abs("/m/model.gguf")}))
+                .unwrap();
         assert_eq!(request.model_label, "model");
         assert_eq!(request.context, DEFAULT_CONTEXT);
         assert_eq!(request.sessions, 1);
@@ -779,13 +781,17 @@ mod tests {
             .unwrap_err()
             .contains("model_path"));
         assert!(LoadRequest::from_json(&json!({"model_path": "m.gguf"})).is_err());
-        assert!(LoadRequest::from_json(&json!({"model_path": "/m", "role": "x"})).is_err());
+        assert!(
+            LoadRequest::from_json(&json!({"model_path": crate::test_abs("/m"), "role": "x"}))
+                .is_err()
+        );
     }
 
     #[test]
     fn what_the_engine_cannot_run_is_refused_before_it_starts() {
         let mut request =
-            LoadRequest::from_json(&json!({"model_path": "/nowhere/model.gguf"})).unwrap();
+            LoadRequest::from_json(&json!({"model_path": crate::test_abs("/nowhere/model.gguf")}))
+                .unwrap();
         assert!(request.check().unwrap_err().contains("not on this machine"));
         request.model_path = std::env::current_exe().unwrap();
         request.link = Some(json!({}));
