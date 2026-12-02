@@ -4,5 +4,10 @@
   "plugin_abi": 1,
   "feature_set": [
     "vllm.core"
-  ]
+  ],
+  "sandbox": {
+    "network": "internet",
+    "listen": "loopback",
+    "gpu": true
+  }
 }
